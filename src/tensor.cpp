@@ -1,11 +1,12 @@
-/* tensor.c - implementation of the ts_* tensor library.
+/* tensor.cpp - implementation of the ts_* tensor library.
  * Copyright (c) 2026 Ganiyu (vectolith-labs). MIT licensed. */
-#include "tensor.h"
+#include "tensor.hpp"
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
 
-#include <math.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+namespace ts {
 
 #define TS_VERSION_STR "0.1.0"
 
@@ -23,7 +24,7 @@ static int64_t ts_numel_of(int ndim, const int64_t *shape) {
     return n;
 }
 
-static void ts_shape_copy(ts_tensor *t, int ndim, const int64_t *shape) {
+static void ts_shape_copy(tensor *t, int ndim, const int64_t *shape) {
     t->ndim = ndim;
     for (int i = 0; i < TS_MAX_DIMS; i++) t->shape[i] = 0;
     for (int i = 0; i < ndim; i++) t->shape[i] = shape[i];
@@ -38,10 +39,10 @@ static uint64_t ts_splitmix64(uint64_t *s) {
 
 /* ---------------- creation ---------------- */
 
-ts_tensor *ts_new(int ndim, const int64_t *shape) {
+tensor *ts_new(int ndim, const int64_t *shape) {
     int64_t n = ts_numel_of(ndim, shape);
     if (n <= 0) return NULL;
-    ts_tensor *t = (ts_tensor *)calloc(1, sizeof(ts_tensor));
+    tensor *t = (tensor *)calloc(1, sizeof(tensor));
     if (!t) return NULL;
     t->data = (float *)calloc((size_t)n, sizeof(float));
     if (!t->data) { free(t); return NULL; }
@@ -51,17 +52,17 @@ ts_tensor *ts_new(int ndim, const int64_t *shape) {
     return t;
 }
 
-ts_tensor *ts_zeros(int ndim, const int64_t *shape) { return ts_new(ndim, shape); }
+tensor *ts_zeros(int ndim, const int64_t *shape) { return ts_new(ndim, shape); }
 
-ts_tensor *ts_filled(int ndim, const int64_t *shape, float v) {
-    ts_tensor *t = ts_new(ndim, shape);
+tensor *ts_filled(int ndim, const int64_t *shape, float v) {
+    tensor *t = ts_new(ndim, shape);
     if (!t) return NULL;
     ts_fill(t, v);
     return t;
 }
 
-ts_tensor *ts_rand_normal(int ndim, const int64_t *shape, float std, uint64_t *state) {
-    ts_tensor *t = ts_new(ndim, shape);
+tensor *ts_rand_normal(int ndim, const int64_t *shape, float std, uint64_t *state) {
+    tensor *t = ts_new(ndim, shape);
     if (!t) return NULL;
     uint64_t s = state ? *state : 0x243F6A8885A308D3ULL;
     if (s == 0) s = 0x243F6A8885A308D3ULL;
@@ -78,23 +79,23 @@ ts_tensor *ts_rand_normal(int ndim, const int64_t *shape, float std, uint64_t *s
     return t;
 }
 
-ts_tensor *ts_arange(int64_t n) {
+tensor *ts_arange(int64_t n) {
     int64_t shape[1] = { n };
-    ts_tensor *t = ts_new(1, shape);
+    tensor *t = ts_new(1, shape);
     if (!t) return NULL;
     for (int64_t i = 0; i < n; i++) t->data[i] = (float)i;
     return t;
 }
 
-ts_tensor *ts_copy(const ts_tensor *t) {
+tensor *ts_copy(const tensor *t) {
     if (!t) return NULL;
-    ts_tensor *o = ts_new(t->ndim, t->shape);
+    tensor *o = ts_new(t->ndim, t->shape);
     if (!o) return NULL;
     memcpy(o->data, t->data, (size_t)t->size * sizeof(float));
     return o;
 }
 
-void ts_free(ts_tensor *t) {
+void ts_free(tensor *t) {
     if (!t) return;
     if (t->owns && t->data) free(t->data);
     free(t);
@@ -102,19 +103,19 @@ void ts_free(ts_tensor *t) {
 
 /* ---------------- shape helpers ---------------- */
 
-int64_t ts_numel(const ts_tensor *t) { return t ? t->size : 0; }
+int64_t ts_numel(const tensor *t) { return t ? t->size : 0; }
 
-int ts_same_shape(const ts_tensor *a, const ts_tensor *b) {
+int ts_same_shape(const tensor *a, const tensor *b) {
     if (!a || !b || a->ndim != b->ndim) return 0;
     for (int i = 0; i < a->ndim; i++) if (a->shape[i] != b->shape[i]) return 0;
     return 1;
 }
 
-ts_tensor *ts_reshape(const ts_tensor *t, int ndim, const int64_t *shape) {
+tensor *ts_reshape(const tensor *t, int ndim, const int64_t *shape) {
     if (!t) return NULL;
     int64_t n = ts_numel_of(ndim, shape);
     if (n != t->size) return NULL;
-    ts_tensor *o = (ts_tensor *)calloc(1, sizeof(ts_tensor));
+    tensor *o = (tensor *)calloc(1, sizeof(tensor));
     if (!o) return NULL;
     ts_shape_copy(o, ndim, shape);
     o->size = n;
@@ -123,10 +124,10 @@ ts_tensor *ts_reshape(const ts_tensor *t, int ndim, const int64_t *shape) {
     return o;
 }
 
-ts_tensor *ts_transpose2d(const ts_tensor *t) {
+tensor *ts_transpose2d(const tensor *t) {
     if (!t || t->ndim != 2) return NULL;
     int64_t shape[2] = { t->shape[1], t->shape[0] };
-    ts_tensor *o = ts_new(2, shape);
+    tensor *o = ts_new(2, shape);
     if (!o) return NULL;
     for (int64_t i = 0; i < t->shape[0]; i++)
         for (int64_t j = 0; j < t->shape[1]; j++)
@@ -134,7 +135,7 @@ ts_tensor *ts_transpose2d(const ts_tensor *t) {
     return o;
 }
 
-void ts_print(const ts_tensor *t, const char *label) {
+void ts_print(const tensor *t, const char *label) {
     if (!t) { printf("%s: (null)\n", label ? label : "tensor"); return; }
     printf("%s: shape (", label ? label : "tensor");
     for (int i = 0; i < t->ndim; i++) printf("%lld%s", (long long)t->shape[i], i + 1 < t->ndim ? ", " : "");
@@ -159,13 +160,13 @@ void ts_print(const ts_tensor *t, const char *label) {
 
 /* ---------------- elementwise ---------------- */
 
-int ts_fill(ts_tensor *t, float v) {
+int ts_fill(tensor *t, float v) {
     if (!t) return -1;
     for (int64_t i = 0; i < t->size; i++) t->data[i] = v;
     return 0;
 }
 
-static int ts_binary(const ts_tensor *a, const ts_tensor *b, ts_tensor *out, int op) {
+static int ts_binary(const tensor *a, const tensor *b, tensor *out, int op) {
     if (!a || !b || !out) return -1;
     if (!ts_same_shape(a, b) || !ts_same_shape(a, out)) return -1;
     for (int64_t i = 0; i < a->size; i++) {
@@ -178,24 +179,24 @@ static int ts_binary(const ts_tensor *a, const ts_tensor *b, ts_tensor *out, int
     return 0;
 }
 
-int ts_add(const ts_tensor *a, const ts_tensor *b, ts_tensor *out) { return ts_binary(a, b, out, 0); }
-int ts_sub(const ts_tensor *a, const ts_tensor *b, ts_tensor *out) { return ts_binary(a, b, out, 1); }
-int ts_mul(const ts_tensor *a, const ts_tensor *b, ts_tensor *out) { return ts_binary(a, b, out, 2); }
+int ts_add(const tensor *a, const tensor *b, tensor *out) { return ts_binary(a, b, out, 0); }
+int ts_sub(const tensor *a, const tensor *b, tensor *out) { return ts_binary(a, b, out, 1); }
+int ts_mul(const tensor *a, const tensor *b, tensor *out) { return ts_binary(a, b, out, 2); }
 
-int ts_add_scalar(const ts_tensor *a, float s, ts_tensor *out) {
+int ts_add_scalar(const tensor *a, float s, tensor *out) {
     if (!a || !out || !ts_same_shape(a, out)) return -1;
     for (int64_t i = 0; i < a->size; i++) out->data[i] = a->data[i] + s;
     return 0;
 }
 
-int ts_scale(const ts_tensor *a, float s, ts_tensor *out) {
+int ts_scale(const tensor *a, float s, tensor *out) {
     if (!a || !out || !ts_same_shape(a, out)) return -1;
     for (int64_t i = 0; i < a->size; i++) out->data[i] = a->data[i] * s;
     return 0;
 }
 
 /* bias has shape (last dim), broadcast over leading dims */
-int ts_add_bias(const ts_tensor *a, const ts_tensor *bias, ts_tensor *out) {
+int ts_add_bias(const tensor *a, const tensor *bias, tensor *out) {
     if (!a || !bias || !out || !ts_same_shape(a, out)) return -1;
     int64_t cols = a->shape[a->ndim - 1];
     if (bias->size != cols) return -1;
@@ -206,13 +207,13 @@ int ts_add_bias(const ts_tensor *a, const ts_tensor *bias, ts_tensor *out) {
     return 0;
 }
 
-int ts_relu(const ts_tensor *a, ts_tensor *out) {
+int ts_relu(const tensor *a, tensor *out) {
     if (!a || !out || !ts_same_shape(a, out)) return -1;
     for (int64_t i = 0; i < a->size; i++) out->data[i] = a->data[i] > 0.0f ? a->data[i] : 0.0f;
     return 0;
 }
 
-int ts_gelu(const ts_tensor *a, ts_tensor *out) {
+int ts_gelu(const tensor *a, tensor *out) {
     if (!a || !out || !ts_same_shape(a, out)) return -1;
     const float k = 0.7978845608028654f; /* sqrt(2/pi) */
     for (int64_t i = 0; i < a->size; i++) {
@@ -222,13 +223,13 @@ int ts_gelu(const ts_tensor *a, ts_tensor *out) {
     return 0;
 }
 
-int ts_sigmoid(const ts_tensor *a, ts_tensor *out) {
+int ts_sigmoid(const tensor *a, tensor *out) {
     if (!a || !out || !ts_same_shape(a, out)) return -1;
     for (int64_t i = 0; i < a->size; i++) out->data[i] = 1.0f / (1.0f + expf(-a->data[i]));
     return 0;
 }
 
-int ts_tanh_(const ts_tensor *a, ts_tensor *out) {
+int ts_tanh_(const tensor *a, tensor *out) {
     if (!a || !out || !ts_same_shape(a, out)) return -1;
     for (int64_t i = 0; i < a->size; i++) out->data[i] = tanhf(a->data[i]);
     return 0;
@@ -249,7 +250,7 @@ static int ts_mm_ref(const float *A, int64_t ar, int64_t ac, const float *B, int
     return 0;
 }
 
-int ts_mm(const ts_tensor *a, const ts_tensor *b, int ta, int tb, ts_tensor *out) {
+int ts_mm(const tensor *a, const tensor *b, int ta, int tb, tensor *out) {
     if (!a || !b || !out || a->ndim != 2 || b->ndim != 2 || out->ndim != 2) return -1;
     int64_t ar = ta ? a->shape[1] : a->shape[0];
     int64_t ac = ta ? a->shape[0] : a->shape[1];
@@ -280,19 +281,19 @@ int ts_mm(const ts_tensor *a, const ts_tensor *b, int ta, int tb, ts_tensor *out
 
 /* ---------------- reductions ---------------- */
 
-float ts_sum(const ts_tensor *t) {
+float ts_sum(const tensor *t) {
     if (!t) return 0.0f;
     double s = 0.0;
     for (int64_t i = 0; i < t->size; i++) s += (double)t->data[i];
     return (float)s;
 }
 
-float ts_mean(const ts_tensor *t) {
+float ts_mean(const tensor *t) {
     if (!t || t->size == 0) return 0.0f;
     return ts_sum(t) / (float)t->size;
 }
 
-int ts_max(const ts_tensor *t, float *out_val, int64_t *out_idx) {
+int ts_max(const tensor *t, float *out_val, int64_t *out_idx) {
     if (!t || t->size == 0) return -1;
     float m = t->data[0];
     int64_t mi = 0;
@@ -303,7 +304,7 @@ int ts_max(const ts_tensor *t, float *out_val, int64_t *out_idx) {
     return 0;
 }
 
-int ts_softmax_rows(const ts_tensor *x, ts_tensor *out) {
+int ts_softmax_rows(const tensor *x, tensor *out) {
     if (!x || !out || x->ndim != 2 || !ts_same_shape(x, out)) return -1;
     int64_t n = x->shape[0], c = x->shape[1];
     for (int64_t r = 0; r < n; r++) {
@@ -336,7 +337,7 @@ static void ts_normalise(const float *x, int64_t n, int64_t d, float eps, float 
     }
 }
 
-int ts_rmsnorm(const ts_tensor *x, const ts_tensor *w, float eps, ts_tensor *out) {
+int ts_rmsnorm(const tensor *x, const tensor *w, float eps, tensor *out) {
     if (!x || !out || x->ndim != 2 || !ts_same_shape(x, out)) return -1;
     int64_t d = x->shape[1];
     if (w && w->size != d) return -1;
@@ -344,7 +345,7 @@ int ts_rmsnorm(const ts_tensor *x, const ts_tensor *w, float eps, ts_tensor *out
     return 0;
 }
 
-int ts_layernorm(const ts_tensor *x, const ts_tensor *w, const ts_tensor *b, float eps, ts_tensor *out) {
+int ts_layernorm(const tensor *x, const tensor *w, const tensor *b, float eps, tensor *out) {
     if (!x || !out || x->ndim != 2 || !ts_same_shape(x, out)) return -1;
     int64_t d = x->shape[1];
     if (w && w->size != d) return -1;
@@ -354,7 +355,7 @@ int ts_layernorm(const ts_tensor *x, const ts_tensor *w, const ts_tensor *b, flo
     return 0;
 }
 
-int ts_embedding(const ts_tensor *table, const int32_t *ids, int64_t n_ids, ts_tensor *out) {
+int ts_embedding(const tensor *table, const int32_t *ids, int64_t n_ids, tensor *out) {
     if (!table || !ids || !out || table->ndim != 2) return -1;
     int64_t rows = table->shape[0], d = table->shape[1];
     if (out->ndim != 2 || out->shape[0] != n_ids || out->shape[1] != d) return -1;
@@ -366,7 +367,7 @@ int ts_embedding(const ts_tensor *table, const int32_t *ids, int64_t n_ids, ts_t
     return 0;
 }
 
-int ts_argmax_rows(const ts_tensor *x, int64_t *out) {
+int ts_argmax_rows(const tensor *x, int64_t *out) {
     if (!x || !out || x->ndim != 2) return -1;
     int64_t n = x->shape[0], c = x->shape[1];
     for (int64_t r = 0; r < n; r++) {
@@ -379,11 +380,11 @@ int ts_argmax_rows(const ts_tensor *x, int64_t *out) {
     return 0;
 }
 
-float ts_cross_entropy(const ts_tensor *logits, const int32_t *labels, ts_tensor *dlogits) {
+float ts_cross_entropy(const tensor *logits, const int32_t *labels, tensor *dlogits) {
     if (!logits || !labels || logits->ndim != 2) return -1.0f;
     int64_t n = logits->shape[0], c = logits->shape[1];
     double total = 0.0;
-    ts_tensor *probs = ts_new(2, logits->shape);
+    tensor *probs = ts_new(2, logits->shape);
     if (!probs) return -1.0f;
     ts_softmax_rows(logits, probs);
     for (int64_t r = 0; r < n; r++) {
@@ -405,7 +406,7 @@ float ts_cross_entropy(const ts_tensor *logits, const int32_t *labels, ts_tensor
     return (float)(total / (double)n);
 }
 
-int ts_sgd_step(ts_tensor *p, const ts_tensor *g, float lr) {
+int ts_sgd_step(tensor *p, const tensor *g, float lr) {
     if (!p || !g || !ts_same_shape(p, g)) return -1;
     for (int64_t i = 0; i < p->size; i++) p->data[i] -= lr * g->data[i];
     return 0;
@@ -415,7 +416,7 @@ int ts_sgd_step(ts_tensor *p, const ts_tensor *g, float lr) {
 
 static const char TS_MAGIC[4] = { 'T', 'S', '0', '1' };
 
-int ts_save(const char *path, const ts_tensor *t) {
+int ts_save(const char *path, const tensor *t) {
     if (!path || !t) return -1;
     FILE *f = fopen(path, "wb");
     if (!f) return -1;
@@ -432,7 +433,7 @@ int ts_save(const char *path, const ts_tensor *t) {
     return ok ? 0 : -1;
 }
 
-ts_tensor *ts_load(const char *path) {
+tensor *ts_load(const char *path) {
     if (!path) return NULL;
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
@@ -447,10 +448,12 @@ ts_tensor *ts_load(const char *path) {
         fclose(f);
         return NULL;
     }
-    ts_tensor *t = ts_new(ndim, shape);
+    tensor *t = ts_new(ndim, shape);
     if (!t || t->size != size) { ts_free(t); fclose(f); return NULL; }
     size_t got = fread(t->data, sizeof(float), (size_t)t->size, f);
     fclose(f);
     if (got != (size_t)t->size) { ts_free(t); return NULL; }
     return t;
 }
+
+} // namespace ts

@@ -1,11 +1,11 @@
 # tensor (ts)
 
-A small tensor library for machine learning, written from scratch in C11.
+A small tensor library for machine learning, written from scratch in C++20.
 
 No third-party code, no borrowed source, no vendored headers — every line in
-`include/tensor.h`, `src/tensor.c`, `tests/` and `examples/` was written for
-this repository. Plain C11, row-major, float32, zero dependencies beyond libc
-and libm.
+`include/tensor.hpp`, `src/tensor.cpp`, `tests/` and `examples/` was written for
+this repository. C++20, row-major, float32, zero dependencies beyond the
+standard library and libm.
 
 ## What it does
 
@@ -35,7 +35,7 @@ make test       # unit tests (76 checks)
 make train      # MLP training example
 ```
 
-Requires only a C11 compiler and libm. With CMake instead:
+Requires only a C++20 compiler and libm. With CMake instead:
 
 ```sh
 cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build && ctest --test-dir build
@@ -43,7 +43,7 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build && ctest --test
 
 ## Example
 
-`examples/train_mlp.c` trains a 2-layer MLP (2 → 32 → 4) on four gaussian
+`examples/train_mlp.cpp` trains a 2-layer MLP (2 → 32 → 4) on four gaussian
 blobs, writing the forward pass, the backward pass and the SGD update by hand on
 top of the primitives:
 
@@ -63,7 +63,7 @@ probes:
 
 ## Testing
 
-`tests/test_tensor.c` covers creation and validation, elementwise ops, every
+`tests/test_tensor.cpp` covers creation and validation, elementwise ops, every
 activation, matmul in all four transposition combinations, softmax/CE numerics
 against a hand-computed value, layer and RMS normalisation, embeddings,
 save/load round-trips, reshape aliasing, plus a finite-difference gradient check
@@ -73,7 +73,7 @@ The suite runs clean under `-fsanitize=address,undefined`.
 
 ```sh
 make test
-cc -g -O1 -fsanitize=address,undefined -Iinclude tests/test_tensor.c src/tensor.c -lm -o t && ./t
+c++ -std=c++20 -g -O1 -fsanitize=address,undefined -Iinclude tests/test_tensor.cpp src/tensor.cpp -lm -o t && ./t
 ```
 
 ## Status
