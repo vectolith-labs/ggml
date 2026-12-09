@@ -1,157 +1,141 @@
-/* examples/train_mlp.cpp - trains a 2-layer MLP from scratch with the ts_* library.
+/* examples/train_mlp.cpp - train a 2-layer MLP with the ts tensor library.
  *
- * Task: 4-class classification of 2-D points drawn from four gaussian blobs.
- * Everything (forward, backward, SGD) is written by hand here, so the library
- * only has to provide tensors and the primitive ops.
+ * Classifies 2-D points drawn from four Gaussian blobs. Forward propagation,
+ * backpropagation, and SGD are expressed using the library's C++ tensor API.
  */
 #include "tensor.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
+#include <cstdint>
+#include <filesystem>
+#include <iomanip>
+#include <iostream>
+#include <functional>
+#include <numeric>
+#include <ranges>
+#include <vector>
 
-using namespace ts;
+namespace {
 
-#define N_SAMPLES 512
-#define N_CLASSES 4
-#define N_HIDDEN  32
-#define N_FEATURES 2
-#define STEPS 2000
-#define LR 0.35f
+constexpr std::int64_t sample_count = 512;
+constexpr std::int64_t class_count = 4;
+constexpr std::int64_t hidden_size = 32;
+constexpr std::int64_t feature_count = 2;
+constexpr int training_steps = 2000;
+constexpr float learning_rate = 0.35f;
 
-static void col_sum(const tensor *m, tensor *out) {
-    /* out[j] = sum_i m[i, j] */
-    int64_t rows = m->shape[0], cols = m->shape[1];
-    for (int64_t j = 0; j < cols; j++) {
-        float s = 0.0f;
-        for (int64_t i = 0; i < rows; i++) s += m->data[i * cols + j];
-        out->data[j] = s;
+ts::Tensor column_sum(const ts::Tensor& matrix) {
+    const auto rows = static_cast<std::size_t>(matrix.shape()[0]);
+    const auto columns = static_cast<std::size_t>(matrix.shape()[1]);
+    ts::Tensor result({static_cast<std::int64_t>(columns)});
+    for (std::size_t column = 0; column < columns; ++column) {
+        for (std::size_t row = 0; row < rows; ++row) {
+            result[column] += matrix[row * columns + column];
+        }
     }
+    return result;
 }
 
-static float accuracy(const tensor *logits, const int32_t *labels) {
-    int64_t n = logits->shape[0];
-    int64_t *pred = (int64_t *)malloc((size_t)n * sizeof(int64_t));
-    ts_argmax_rows(logits, pred);
-    int64_t correct = 0;
-    for (int64_t i = 0; i < n; i++) if (pred[i] == labels[i]) correct++;
-    free(pred);
-    return (float)correct / (float)n;
+float accuracy(const ts::Tensor& logits, const std::vector<std::int32_t>& labels) {
+    const auto predictions = ts::argmax_rows(logits);
+    const auto correct = std::inner_product(
+        predictions.begin(), predictions.end(), labels.begin(), std::size_t{0},
+        std::plus<>{}, [](std::size_t prediction, std::int32_t label) {
+            return prediction == static_cast<std::size_t>(label) ? std::size_t{1} : std::size_t{0};
+        });
+    return static_cast<float>(correct) / static_cast<float>(labels.size());
 }
 
-int main(void) {
-    printf("ts tensor library %s - MLP example\n", ts_version());
+} // namespace
 
-    uint64_t seed = 42;
+int main() {
+    std::cout << "ts tensor library " << ts::version() << " - MLP example\n";
 
-    /* ---- synthetic data: 4 gaussian blobs ---- */
-    int64_t sx[2] = { N_SAMPLES, N_FEATURES };
-    tensor *x = ts_zeros(2, sx);
-    int32_t *labels = (int32_t *)malloc((size_t)N_SAMPLES * sizeof(int32_t));
-    const float cx[N_CLASSES] = { 2.0f, -2.0f, 2.0f, -2.0f };
-    const float cy[N_CLASSES] = { 2.0f, 2.0f, -2.0f, -2.0f };
-    for (int i = 0; i < N_SAMPLES; i++) {
-        int c = i % N_CLASSES;
-        int64_t shape[2] = { 1, 2 };
-        tensor *noise = ts_rand_normal(2, shape, 0.55f, &seed);
-        x->data[i * 2 + 0] = cx[c] + noise->data[0];
-        x->data[i * 2 + 1] = cy[c] + noise->data[1];
-        labels[i] = (int32_t)c;
-        ts_free(noise);
+    std::uint64_t seed = 42;
+    ts::Tensor input({sample_count, feature_count});
+    std::vector<std::int32_t> labels(static_cast<std::size_t>(sample_count));
+    constexpr std::array<float, class_count> center_x{2.0f, -2.0f, 2.0f, -2.0f};
+    constexpr std::array<float, class_count> center_y{2.0f, 2.0f, -2.0f, -2.0f};
+    const auto noise = ts::randn({sample_count, feature_count}, 0.55f, seed);
+    for (std::size_t row = 0; row < labels.size(); ++row) {
+        const auto label = row % static_cast<std::size_t>(class_count);
+        input[row * 2] = center_x[label] + noise[row * 2];
+        input[row * 2 + 1] = center_y[label] + noise[row * 2 + 1];
+        labels[row] = static_cast<std::int32_t>(label);
     }
 
-    /* ---- parameters ---- */
-    int64_t s1[2] = { N_FEATURES, N_HIDDEN };
-    int64_t s2[2] = { N_HIDDEN, N_CLASSES };
-    int64_t sb1[1] = { N_HIDDEN };
-    int64_t sb2[1] = { N_CLASSES };
-    tensor *w1 = ts_rand_normal(2, s1, sqrtf(1.0f / N_FEATURES), &seed);
-    tensor *w2 = ts_rand_normal(2, s2, sqrtf(1.0f / N_HIDDEN), &seed);
-    tensor *b1 = ts_zeros(1, sb1);
-    tensor *b2 = ts_zeros(1, sb2);
+    auto weights1 = ts::randn(
+        {feature_count, hidden_size}, std::sqrt(1.0f / feature_count), seed);
+    auto weights2 = ts::randn(
+        {hidden_size, class_count}, std::sqrt(1.0f / hidden_size), seed);
+    ts::Tensor bias1({hidden_size});
+    ts::Tensor bias2({class_count});
 
-    /* ---- activations / grads ---- */
-    int64_t sh[2] = { N_SAMPLES, N_HIDDEN };
-    int64_t sl[2] = { N_SAMPLES, N_CLASSES };
-    tensor *h = ts_zeros(2, sh);
-    tensor *hpre = ts_zeros(2, sh);
-    tensor *logits = ts_zeros(2, sl);
-    tensor *dlogits = ts_zeros(2, sl);
-    tensor *dh = ts_zeros(2, sh);
-    tensor *dhpre = ts_zeros(2, sh);
-    tensor *gw1 = ts_zeros(2, s1);
-    tensor *gw2 = ts_zeros(2, s2);
-    tensor *gb1 = ts_zeros(1, sb1);
-    tensor *gb2 = ts_zeros(1, sb2);
+    float first_loss = 0.0f;
+    float loss = 0.0f;
+    ts::Tensor logits({sample_count, class_count});
+    for (int step = 0; step < training_steps; ++step) {
+        const auto hidden_pre_activation = ts::add_bias(ts::matmul(input, weights1), bias1);
+        const auto hidden = ts::relu(hidden_pre_activation);
+        logits = ts::add_bias(ts::matmul(hidden, weights2), bias2);
+        const auto loss_and_gradient = ts::cross_entropy(logits, labels);
+        loss = loss_and_gradient.loss;
+        if (step == 0) {
+            first_loss = loss;
+        }
 
-    float first_loss = 0.0f, loss = 0.0f;
-    for (int step = 0; step < STEPS; step++) {
-        /* forward: z1 = x W1 + b1, h = relu(z1), logits = h W2 + b2 */
-        if (ts_mm(x, w1, 0, 0, hpre) != 0) return 1;
-        if (ts_add_bias(hpre, b1, hpre) != 0) return 1;
-        if (ts_relu(hpre, h) != 0) return 1;
-        if (ts_mm(h, w2, 0, 0, logits) != 0) return 1;
-        if (ts_add_bias(logits, b2, logits) != 0) return 1;
+        const auto gradient_weights2 = ts::matmul(hidden, loss_and_gradient.gradient, true);
+        const auto gradient_bias2 = column_sum(loss_and_gradient.gradient);
+        const auto gradient_hidden =
+            ts::matmul(loss_and_gradient.gradient, weights2, false, true);
 
-        loss = ts_cross_entropy(logits, labels, dlogits);
-        if (step == 0) first_loss = loss;
+        ts::Tensor gradient_hidden_pre_activation(hidden_pre_activation.shape());
+        for (std::size_t index = 0; index < gradient_hidden_pre_activation.size(); ++index) {
+            gradient_hidden_pre_activation[index] =
+                hidden_pre_activation[index] > 0.0f ? gradient_hidden[index] : 0.0f;
+        }
+        const auto gradient_weights1 =
+            ts::matmul(input, gradient_hidden_pre_activation, true);
+        const auto gradient_bias1 = column_sum(gradient_hidden_pre_activation);
 
-        /* backward */
-        if (ts_mm(h, dlogits, 1, 0, gw2) != 0) return 1;      /* dW2 = H^T dL */
-        col_sum(dlogits, gb2);
-        if (ts_mm(dlogits, w2, 0, 1, dh) != 0) return 1;      /* dH = dL W2^T */
-        for (int64_t i = 0; i < dh->size; i++)
-            dhpre->data[i] = hpre->data[i] > 0.0f ? dh->data[i] : 0.0f;
-        if (ts_mm(x, dhpre, 1, 0, gw1) != 0) return 1;        /* dW1 = X^T dZ1 */
-        col_sum(dhpre, gb1);
+        ts::sgd_step(weights1, gradient_weights1, learning_rate);
+        ts::sgd_step(weights2, gradient_weights2, learning_rate);
+        ts::sgd_step(bias1, gradient_bias1, learning_rate);
+        ts::sgd_step(bias2, gradient_bias2, learning_rate);
 
-        ts_sgd_step(w1, gw1, LR);
-        ts_sgd_step(w2, gw2, LR);
-        ts_sgd_step(b1, gb1, LR);
-        ts_sgd_step(b2, gb2, LR);
-
-        if (step % 200 == 0 || step == STEPS - 1)
-            printf("step %4d  loss %.6f  acc %.3f\n", step, loss, accuracy(logits, labels));
+        if (step % 200 == 0 || step == training_steps - 1) {
+            std::cout << "step " << std::setw(4) << step << "  loss "
+                      << std::fixed << std::setprecision(6) << loss
+                      << "  acc " << std::setprecision(3) << accuracy(logits, labels) << '\n';
+        }
     }
 
-    printf("\nfirst loss %.6f -> final loss %.6f\n", first_loss, loss);
-    printf("final accuracy %.3f\n", accuracy(logits, labels));
+    std::cout << "\nfirst loss " << std::fixed << std::setprecision(6) << first_loss
+              << " -> final loss " << loss << '\n';
+    std::cout << "final accuracy " << std::setprecision(3) << accuracy(logits, labels) << '\n';
 
-    /* a couple of predictions to show it generalises to fresh points */
-    int64_t st[2] = { 4, 2 };
-    tensor *probe = ts_zeros(2, st);
-    float pts[8] = { 2.1f, 1.9f, -1.8f, 2.2f, 1.9f, -2.1f, -2.2f, -1.7f };
-    for (int i = 0; i < 8; i++) probe->data[i] = pts[i];
-    int64_t sph[2] = { 4, N_HIDDEN };
-    tensor *ph = ts_zeros(2, sph);
-    tensor *pz = ts_zeros(2, sph);
-    int64_t spl[2] = { 4, N_CLASSES };
-    tensor *plog = ts_zeros(2, spl);
-    tensor *dummy = ts_zeros(2, spl);
-    (void)dummy;
-    ts_mm(probe, w1, 0, 0, pz);
-    ts_add_bias(pz, b1, pz);
-    ts_relu(pz, ph);
-    ts_mm(ph, w2, 0, 0, plog);
-    ts_add_bias(plog, b2, plog);
-    int64_t pred[4];
-    ts_argmax_rows(plog, pred);
-    printf("probes:\n");
-    for (int i = 0; i < 4; i++)
-        printf("  (%.1f, %.1f) -> class %lld\n", pts[i * 2], pts[i * 2 + 1], (long long)pred[i]);
-
-    tensor *saved = NULL;
-    if (ts_save("/tmp/ts_mlp_w1.bin", w1) == 0) {
-        saved = ts_load("/tmp/ts_mlp_w1.bin");
-        printf("\ncheckpoint round-trip: %s\n", saved ? "ok" : "failed");
+    ts::Tensor probes({4, feature_count});
+    constexpr std::array<float, 8> points{
+        2.1f, 1.9f, -1.8f, 2.2f, 1.9f, -2.1f, -2.2f, -1.7f};
+    std::ranges::copy(points, probes.values().begin());
+    const auto probe_hidden =
+        ts::relu(ts::add_bias(ts::matmul(probes, weights1), bias1));
+    const auto probe_logits = ts::add_bias(ts::matmul(probe_hidden, weights2), bias2);
+    const auto predictions = ts::argmax_rows(probe_logits);
+    std::cout << "probes:\n";
+    for (std::size_t row = 0; row < predictions.size(); ++row) {
+        std::cout << "  (" << points[row * 2] << ", " << points[row * 2 + 1]
+                  << ") -> class " << predictions[row] << '\n';
     }
 
-    ts_free(x); ts_free(w1); ts_free(w2); ts_free(b1); ts_free(b2);
-    ts_free(h); ts_free(hpre); ts_free(logits); ts_free(dlogits); ts_free(dh); ts_free(dhpre);
-    ts_free(gw1); ts_free(gw2); ts_free(gb1); ts_free(gb2);
-    ts_free(probe); ts_free(ph); ts_free(pz); ts_free(plog); ts_free(dummy);
-    if (saved) ts_free(saved);
-    free(labels);
-    remove("/tmp/ts_mlp_w1.bin");
+    const auto checkpoint = std::filesystem::temp_directory_path() / "ts_mlp_w1.bin";
+    ts::save(checkpoint, weights1);
+    const auto restored = ts::load(checkpoint);
+    std::filesystem::remove(checkpoint);
+    std::cout << "\ncheckpoint round-trip: "
+              << (restored.values().size() == weights1.values().size() ? "ok" : "failed")
+              << '\n';
     return loss < 0.15f ? 0 : 2;
 }

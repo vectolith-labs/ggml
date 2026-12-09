@@ -7,14 +7,13 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_library(tensor STATIC src/tensor.cpp)
 target_include_directories(tensor PUBLIC include)
-target_link_libraries(tensor PUBLIC m)
 target_compile_options(tensor PRIVATE -Wall -Wextra -Wpedantic)
 
 add_executable(test_tensor tests/test_tensor.cpp)
-target_link_libraries(test_tensor PRIVATE tensor m)
+target_link_libraries(test_tensor PRIVATE tensor)
 
 add_executable(train_mlp examples/train_mlp.cpp)
-target_link_libraries(train_mlp PRIVATE tensor m)
+target_link_libraries(train_mlp PRIVATE tensor)
 
 enable_testing()
 add_test(NAME tensor_unit_tests COMMAND test_tensor)

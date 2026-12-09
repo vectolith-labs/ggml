@@ -1,90 +1,62 @@
-# tensor (ts)
+# tensor
 
-A small tensor library for machine learning, written from scratch in C++20.
+A small, self-contained C++20 tensor library for machine learning. Tensors own
+their storage with RAII, expose typed spans for contiguous data, and throw
+standard exceptions when shapes or arguments are invalid. Reshapes share
+storage safely through shared ownership.
 
-No third-party code, no borrowed source, no vendored headers — every line in
-`include/tensor.hpp`, `src/tensor.cpp`, `tests/` and `examples/` was written for
-this repository. C++20, row-major, float32, zero dependencies beyond the
-standard library and libm.
+The project has no third-party dependencies. Data is row-major and float32.
 
-## What it does
+## Features
 
-Tensors
-- creation: `ts_new`, `ts_zeros`, `ts_filled`, `ts_rand_normal`, `ts_arange`, `ts_copy`
-- shape: `ts_reshape` (shares storage), `ts_transpose2d`, `ts_numel`, `ts_same_shape`
-- elementwise: `ts_add`, `ts_sub`, `ts_mul`, `ts_add_scalar`, `ts_scale`, `ts_add_bias`
-- activations: `ts_relu`, `ts_gelu`, `ts_sigmoid`, `ts_tanh_`
+- Tensor creation, copying, random normal initialization, and shared reshape
+- Elementwise arithmetic with named functions and operators, bias broadcasting,
+  and ReLU/GELU/sigmoid/tanh
+- Two-dimensional matrix multiplication with optional transposed operands
+- Sum, mean, max, row-wise softmax, and row-wise argmax
+- RMS and layer normalization, embeddings, and mean softmax cross entropy with
+  gradients
+- In-place SGD updates and binary save/load
 
-Math
-- `ts_mm(a, b, ta, tb, out)` — matrix multiply with optional transposition of
-  either operand, so `Xᵀ·dL` and `dL·Wᵀ` need no materialised copies
-- reductions: `ts_sum`, `ts_mean`, `ts_max`, `ts_argmax_rows`
-- training primitives: `ts_softmax_rows`, `ts_cross_entropy` (mean softmax CE,
-  also writes dLogits), `ts_sgd_step`
-- normalisation: `ts_rmsnorm`, `ts_layernorm`
-- `ts_embedding` for token lookup tables
-
-I/O
-- `ts_save` / `ts_load` — binary tensor files with a magic header and shape
+The public API is in namespace `ts`. `Tensor` manages its data automatically;
+invalid shapes, mismatched operands, and invalid indices report standard C++
+exceptions. Contiguous data is accessible as `std::span`, and tensors can be
+written to standard output with `operator<<`.
 
 ## Build
 
 ```sh
-make            # library, tests, example
-make test       # unit tests (76 checks)
+make            # library, tests, and example
+make test       # unit tests
 make train      # MLP training example
 ```
 
-Requires only a C++20 compiler and libm. With CMake instead:
+Requires a C++20 compiler. With CMake:
 
 ```sh
-cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build && ctest --test-dir build
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure
 ```
 
 ## Example
 
-`examples/train_mlp.cpp` trains a 2-layer MLP (2 → 32 → 4) on four gaussian
-blobs, writing the forward pass, the backward pass and the SGD update by hand on
-top of the primitives:
-
-```
-step    0  loss 2.482607  acc 0.000
-step  200  loss 0.002125  acc 1.000
-step 1999  loss 0.000281  acc 1.000
-
-first loss 2.482607 -> final loss 0.000281
-final accuracy 1.000
-probes:
-  (2.1, 1.9) -> class 0
-  (-1.8, 2.2) -> class 1
-  (1.9, -2.1) -> class 2
-  (-2.2, -1.7) -> class 3
-```
+`examples/train_mlp.cpp` trains a 2-layer MLP (2 → 32 → 4) on four Gaussian
+blobs. It uses value-returning tensor operations, RAII-managed storage, standard
+containers for labels, and exception-based error reporting.
 
 ## Testing
 
-`tests/test_tensor.cpp` covers creation and validation, elementwise ops, every
-activation, matmul in all four transposition combinations, softmax/CE numerics
-against a hand-computed value, layer and RMS normalisation, embeddings,
-save/load round-trips, reshape aliasing, plus a finite-difference gradient check
-of dW through softmax cross entropy and a check that SGD lowers the loss.
-
-The suite runs clean under `-fsanitize=address,undefined`.
+`tests/test_tensor.cpp` exercises shape validation and shared views, math
+operations, activations, transposed matrix multiplication, reductions,
+normalization, embeddings, persistence, gradients, and SGD.
 
 ```sh
 make test
-c++ -std=c++20 -g -O1 -fsanitize=address,undefined -Iinclude tests/test_tensor.cpp src/tensor.cpp -lm -o t && ./t
+c++ -std=c++20 -g -O1 -fsanitize=address,undefined -Iinclude \
+  tests/test_tensor.cpp src/tensor.cpp -o /tmp/test_tensor && /tmp/test_tensor
 ```
-
-## Status
-
-Version 0.1.0. Deliberately small: CPU, float32, 2-D matmul, no autograd engine
-(back-propagation is written per model in the example). Planned next: higher-rank
-reductions, blocked/generic matmul kernels, fused attention, and an optional
-autograd tape.
 
 ## Licence
 
 MIT. See LICENSE.
-
-Copyright (c) 2026 Ganiyu.

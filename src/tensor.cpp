@@ -1,459 +1,538 @@
-/* tensor.cpp - implementation of the ts_* tensor library.
+/* tensor.cpp - implementation of the ts tensor library.
  * Copyright (c) 2026 Ganiyu (vectolith-labs). MIT licensed. */
 #include "tensor.hpp"
+
+#include <algorithm>
+#include <array>
 #include <cmath>
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
+#include <fstream>
+#include <iomanip>
+#include <limits>
+#include <numeric>
+#include <ostream>
+#include <random>
+#include <stdexcept>
+#include <string>
 
 namespace ts {
+namespace {
 
-#define TS_VERSION_STR "0.1.0"
+constexpr std::string_view version_string = "0.2.0";
+constexpr std::array<char, 4> file_magic{'T', 'S', '0', '1'};
+constexpr std::size_t maximum_rank = 4;
 
-const char *ts_version(void) { return TS_VERSION_STR; }
-
-/* ---------------- internals ---------------- */
-
-static int64_t ts_numel_of(int ndim, const int64_t *shape) {
-    if (ndim < 1 || ndim > TS_MAX_DIMS) return -1;
-    int64_t n = 1;
-    for (int i = 0; i < ndim; i++) {
-        if (shape[i] <= 0) return -1;
-        n *= shape[i];
+std::size_t element_count(const Shape& shape) {
+    if (shape.empty() || shape.size() > maximum_rank) {
+        throw std::invalid_argument("tensor rank must be between 1 and 4");
     }
-    return n;
-}
 
-static void ts_shape_copy(tensor *t, int ndim, const int64_t *shape) {
-    t->ndim = ndim;
-    for (int i = 0; i < TS_MAX_DIMS; i++) t->shape[i] = 0;
-    for (int i = 0; i < ndim; i++) t->shape[i] = shape[i];
-}
-
-static uint64_t ts_splitmix64(uint64_t *s) {
-    uint64_t z = (*s += 0x9E3779B97F4A7C15ULL);
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-    return z ^ (z >> 31);
-}
-
-/* ---------------- creation ---------------- */
-
-tensor *ts_new(int ndim, const int64_t *shape) {
-    int64_t n = ts_numel_of(ndim, shape);
-    if (n <= 0) return NULL;
-    tensor *t = (tensor *)calloc(1, sizeof(tensor));
-    if (!t) return NULL;
-    t->data = (float *)calloc((size_t)n, sizeof(float));
-    if (!t->data) { free(t); return NULL; }
-    ts_shape_copy(t, ndim, shape);
-    t->size = n;
-    t->owns = 1;
-    return t;
-}
-
-tensor *ts_zeros(int ndim, const int64_t *shape) { return ts_new(ndim, shape); }
-
-tensor *ts_filled(int ndim, const int64_t *shape, float v) {
-    tensor *t = ts_new(ndim, shape);
-    if (!t) return NULL;
-    ts_fill(t, v);
-    return t;
-}
-
-tensor *ts_rand_normal(int ndim, const int64_t *shape, float std, uint64_t *state) {
-    tensor *t = ts_new(ndim, shape);
-    if (!t) return NULL;
-    uint64_t s = state ? *state : 0x243F6A8885A308D3ULL;
-    if (s == 0) s = 0x243F6A8885A308D3ULL;
-    for (int64_t i = 0; i < t->size; i++) {
-        /* Box-Muller from two uniforms in (0,1] */
-        uint64_t r1 = ts_splitmix64(&s);
-        uint64_t r2 = ts_splitmix64(&s);
-        double u1 = ((double)(r1 >> 11) + 1.0) / 9007199254740994.0;
-        double u2 = ((double)(r2 >> 11) + 1.0) / 9007199254740994.0;
-        double z = sqrt(-2.0 * log(u1)) * cos(6.283185307179586 * u2);
-        t->data[i] = (float)(z * (double)std);
+    std::size_t count = 1;
+    for (const auto dimension : shape) {
+        if (dimension <= 0 ||
+            static_cast<std::uint64_t>(dimension) >
+                std::numeric_limits<std::size_t>::max() / count) {
+            throw std::invalid_argument("tensor dimensions must be positive and fit in memory");
+        }
+        count *= static_cast<std::size_t>(dimension);
     }
-    if (state) *state = s;
-    return t;
+    return count;
 }
 
-tensor *ts_arange(int64_t n) {
-    int64_t shape[1] = { n };
-    tensor *t = ts_new(1, shape);
-    if (!t) return NULL;
-    for (int64_t i = 0; i < n; i++) t->data[i] = (float)i;
-    return t;
+void require_same_shape(const Tensor& a, const Tensor& b) {
+    if (!a.same_shape(b)) {
+        throw std::invalid_argument("tensor shapes must match");
+    }
 }
 
-tensor *ts_copy(const tensor *t) {
-    if (!t) return NULL;
-    tensor *o = ts_new(t->ndim, t->shape);
-    if (!o) return NULL;
-    memcpy(o->data, t->data, (size_t)t->size * sizeof(float));
-    return o;
+void require_matrix(const Tensor& tensor) {
+    if (tensor.rank() != 2) {
+        throw std::invalid_argument("operation requires a 2-D tensor");
+    }
 }
 
-void ts_free(tensor *t) {
-    if (!t) return;
-    if (t->owns && t->data) free(t->data);
-    free(t);
+Tensor normalize(const Tensor& input, bool center, float epsilon,
+                 const Tensor* weight, const Tensor* bias) {
+    require_matrix(input);
+    const auto rows = static_cast<std::size_t>(input.shape()[0]);
+    const auto columns = static_cast<std::size_t>(input.shape()[1]);
+    if (weight && weight->size() != columns) {
+        throw std::invalid_argument("normalisation weight must match the feature dimension");
+    }
+    if (bias && bias->size() != columns) {
+        throw std::invalid_argument("normalisation bias must match the feature dimension");
+    }
+    if (epsilon < 0.0f) {
+        throw std::invalid_argument("epsilon must be non-negative");
+    }
+
+    Tensor output(input.shape());
+    const auto source = input.values();
+    auto destination = output.values();
+    const auto weights = weight ? weight->values() : std::span<const float>{};
+    const auto biases = bias ? bias->values() : std::span<const float>{};
+
+    for (std::size_t row_index = 0; row_index < rows; ++row_index) {
+        const auto offset = row_index * columns;
+        double average = 0.0;
+        if (center) {
+            for (std::size_t column = 0; column < columns; ++column) {
+                average += source[offset + column];
+            }
+            average /= static_cast<double>(columns);
+        }
+
+        double squared_sum = 0.0;
+        for (std::size_t column = 0; column < columns; ++column) {
+            const double value = static_cast<double>(source[offset + column]) - average;
+            squared_sum += value * value;
+        }
+        const double variance = squared_sum / static_cast<double>(columns);
+        const float inverse_scale = static_cast<float>(1.0 / std::sqrt(variance + epsilon));
+
+        for (std::size_t column = 0; column < columns; ++column) {
+            float value = static_cast<float>(
+                (static_cast<double>(source[offset + column]) - average) * inverse_scale);
+            if (!weights.empty()) {
+                value *= weights[column];
+            }
+            if (!biases.empty()) {
+                value += biases[column];
+            }
+            destination[offset + column] = value;
+        }
+    }
+    return output;
 }
 
-/* ---------------- shape helpers ---------------- */
-
-int64_t ts_numel(const tensor *t) { return t ? t->size : 0; }
-
-int ts_same_shape(const tensor *a, const tensor *b) {
-    if (!a || !b || a->ndim != b->ndim) return 0;
-    for (int i = 0; i < a->ndim; i++) if (a->shape[i] != b->shape[i]) return 0;
-    return 1;
+template <typename Operation>
+Tensor elementwise(const Tensor& input, Operation operation) {
+    Tensor output(input.shape());
+    const auto source = input.values();
+    auto destination = output.values();
+    std::transform(source.begin(), source.end(), destination.begin(), operation);
+    return output;
 }
 
-tensor *ts_reshape(const tensor *t, int ndim, const int64_t *shape) {
-    if (!t) return NULL;
-    int64_t n = ts_numel_of(ndim, shape);
-    if (n != t->size) return NULL;
-    tensor *o = (tensor *)calloc(1, sizeof(tensor));
-    if (!o) return NULL;
-    ts_shape_copy(o, ndim, shape);
-    o->size = n;
-    o->data = t->data;
-    o->owns = 0;
-    return o;
+} // namespace
+
+Tensor::Tensor(Shape shape, float value)
+    : shape_(std::move(shape)),
+      storage_(std::make_shared<std::vector<float>>(element_count(shape_), value)) {}
+
+Tensor::Tensor(const Tensor& other)
+    : shape_(other.shape_),
+      storage_(std::make_shared<std::vector<float>>(*other.storage_)) {}
+
+Tensor& Tensor::operator=(const Tensor& other) {
+    if (this != &other) {
+        Shape new_shape = other.shape_;
+        auto new_storage = std::make_shared<std::vector<float>>(*other.storage_);
+        shape_.swap(new_shape);
+        storage_.swap(new_storage);
+    }
+    return *this;
 }
 
-tensor *ts_transpose2d(const tensor *t) {
-    if (!t || t->ndim != 2) return NULL;
-    int64_t shape[2] = { t->shape[1], t->shape[0] };
-    tensor *o = ts_new(2, shape);
-    if (!o) return NULL;
-    for (int64_t i = 0; i < t->shape[0]; i++)
-        for (int64_t j = 0; j < t->shape[1]; j++)
-            o->data[j * shape[1] + i] = t->data[i * t->shape[1] + j];
-    return o;
+Tensor::Tensor(Shape shape, std::shared_ptr<std::vector<float>> storage)
+    : shape_(std::move(shape)), storage_(std::move(storage)) {
+    if (element_count(shape_) != storage_->size()) {
+        throw std::invalid_argument("reshaped tensor must preserve its element count");
+    }
 }
 
-void ts_print(const tensor *t, const char *label) {
-    if (!t) { printf("%s: (null)\n", label ? label : "tensor"); return; }
-    printf("%s: shape (", label ? label : "tensor");
-    for (int i = 0; i < t->ndim; i++) printf("%lld%s", (long long)t->shape[i], i + 1 < t->ndim ? ", " : "");
-    printf(")\n");
-    if (t->ndim == 1) {
-        printf("[");
-        for (int64_t i = 0; i < t->size; i++) printf("%s%.4f", i ? ", " : "", t->data[i]);
-        printf("]\n");
-    } else if (t->ndim == 2) {
-        for (int64_t i = 0; i < t->shape[0]; i++) {
-            printf("  [");
-            for (int64_t j = 0; j < t->shape[1]; j++)
-                printf("%s%8.4f", j ? ", " : "", t->data[i * t->shape[1] + j]);
-            printf("]\n");
+bool Tensor::same_shape(const Tensor& other) const noexcept {
+    return shape_ == other.shape_;
+}
+
+void Tensor::fill(float value) noexcept {
+    std::fill(storage_->begin(), storage_->end(), value);
+}
+
+Tensor Tensor::reshape(Shape shape) const {
+    return Tensor(std::move(shape), storage_);
+}
+
+Tensor Tensor::transpose2d() const {
+    require_matrix(*this);
+    const auto rows = static_cast<std::size_t>(shape_[0]);
+    const auto columns = static_cast<std::size_t>(shape_[1]);
+    Tensor output({shape_[1], shape_[0]});
+    for (std::size_t row = 0; row < rows; ++row) {
+        for (std::size_t column = 0; column < columns; ++column) {
+            output[column * rows + row] = (*this)[row * columns + column];
+        }
+    }
+    return output;
+}
+
+Tensor zeros(Shape shape) {
+    return Tensor(std::move(shape));
+}
+
+Tensor filled(Shape shape, float value) {
+    return Tensor(std::move(shape), value);
+}
+
+Tensor randn(Shape shape, float standard_deviation, std::uint64_t& seed) {
+    if (standard_deviation < 0.0f) {
+        throw std::invalid_argument("standard deviation must be non-negative");
+    }
+    Tensor output(std::move(shape));
+    std::mt19937_64 generator(seed);
+    std::normal_distribution<float> distribution(0.0f, standard_deviation);
+    for (auto& value : output.values()) {
+        value = distribution(generator);
+    }
+    seed = generator();
+    return output;
+}
+
+Tensor arange(std::int64_t count) {
+    Tensor output({count});
+    for (std::size_t index = 0; index < output.size(); ++index) {
+        output[index] = static_cast<float>(index);
+    }
+    return output;
+}
+
+Tensor copy(const Tensor& tensor) {
+    Tensor output(tensor.shape());
+    std::ranges::copy(tensor.values(), output.values().begin());
+    return output;
+}
+
+std::ostream& operator<<(std::ostream& stream, const Tensor& tensor) {
+    stream << "tensor: shape (";
+    for (std::size_t dimension = 0; dimension < tensor.rank(); ++dimension) {
+        if (dimension != 0) {
+            stream << ", ";
+        }
+        stream << tensor.shape()[dimension];
+    }
+    stream << ")\n";
+    if (tensor.rank() == 1) {
+        stream << '[';
+        for (std::size_t index = 0; index < tensor.size(); ++index) {
+            stream << (index == 0 ? "" : ", ") << std::fixed << std::setprecision(4)
+                   << tensor[index];
+        }
+        stream << "]\n";
+    } else if (tensor.rank() == 2) {
+        const auto columns = static_cast<std::size_t>(tensor.shape()[1]);
+        for (std::size_t row = 0; row < static_cast<std::size_t>(tensor.shape()[0]); ++row) {
+            stream << "  [";
+            for (std::size_t column = 0; column < columns; ++column) {
+                if (column != 0) {
+                    stream << ", ";
+                }
+                stream << std::setw(8) << std::fixed << std::setprecision(4)
+                       << tensor[row * columns + column];
+            }
+            stream << "]\n";
         }
     } else {
-        printf("  (%lld values) first: ", (long long)t->size);
-        for (int64_t i = 0; i < t->size && i < 8; i++) printf("%s%.4f", i ? ", " : "", t->data[i]);
-        printf("\n");
-    }
-}
-
-/* ---------------- elementwise ---------------- */
-
-int ts_fill(tensor *t, float v) {
-    if (!t) return -1;
-    for (int64_t i = 0; i < t->size; i++) t->data[i] = v;
-    return 0;
-}
-
-static int ts_binary(const tensor *a, const tensor *b, tensor *out, int op) {
-    if (!a || !b || !out) return -1;
-    if (!ts_same_shape(a, b) || !ts_same_shape(a, out)) return -1;
-    for (int64_t i = 0; i < a->size; i++) {
-        switch (op) {
-            case 0: out->data[i] = a->data[i] + b->data[i]; break;
-            case 1: out->data[i] = a->data[i] - b->data[i]; break;
-            default: out->data[i] = a->data[i] * b->data[i]; break;
+        stream << "  (" << tensor.size() << " values) first: ";
+        const auto preview_size = std::min<std::size_t>(tensor.size(), 8);
+        for (std::size_t index = 0; index < preview_size; ++index) {
+            stream << (index == 0 ? "" : ", ") << std::fixed << std::setprecision(4)
+                   << tensor[index];
         }
+        stream << '\n';
     }
-    return 0;
+    return stream;
 }
 
-int ts_add(const tensor *a, const tensor *b, tensor *out) { return ts_binary(a, b, out, 0); }
-int ts_sub(const tensor *a, const tensor *b, tensor *out) { return ts_binary(a, b, out, 1); }
-int ts_mul(const tensor *a, const tensor *b, tensor *out) { return ts_binary(a, b, out, 2); }
-
-int ts_add_scalar(const tensor *a, float s, tensor *out) {
-    if (!a || !out || !ts_same_shape(a, out)) return -1;
-    for (int64_t i = 0; i < a->size; i++) out->data[i] = a->data[i] + s;
-    return 0;
-}
-
-int ts_scale(const tensor *a, float s, tensor *out) {
-    if (!a || !out || !ts_same_shape(a, out)) return -1;
-    for (int64_t i = 0; i < a->size; i++) out->data[i] = a->data[i] * s;
-    return 0;
-}
-
-/* bias has shape (last dim), broadcast over leading dims */
-int ts_add_bias(const tensor *a, const tensor *bias, tensor *out) {
-    if (!a || !bias || !out || !ts_same_shape(a, out)) return -1;
-    int64_t cols = a->shape[a->ndim - 1];
-    if (bias->size != cols) return -1;
-    int64_t rows = a->size / cols;
-    for (int64_t r = 0; r < rows; r++)
-        for (int64_t c = 0; c < cols; c++)
-            out->data[r * cols + c] = a->data[r * cols + c] + bias->data[c];
-    return 0;
-}
-
-int ts_relu(const tensor *a, tensor *out) {
-    if (!a || !out || !ts_same_shape(a, out)) return -1;
-    for (int64_t i = 0; i < a->size; i++) out->data[i] = a->data[i] > 0.0f ? a->data[i] : 0.0f;
-    return 0;
-}
-
-int ts_gelu(const tensor *a, tensor *out) {
-    if (!a || !out || !ts_same_shape(a, out)) return -1;
-    const float k = 0.7978845608028654f; /* sqrt(2/pi) */
-    for (int64_t i = 0; i < a->size; i++) {
-        float x = a->data[i];
-        out->data[i] = 0.5f * x * (1.0f + tanhf(k * (x + 0.044715f * x * x * x)));
+Tensor add(const Tensor& a, const Tensor& b) {
+    require_same_shape(a, b);
+    Tensor output(a.shape());
+    for (std::size_t index = 0; index < a.size(); ++index) {
+        output[index] = a[index] + b[index];
     }
-    return 0;
+    return output;
 }
 
-int ts_sigmoid(const tensor *a, tensor *out) {
-    if (!a || !out || !ts_same_shape(a, out)) return -1;
-    for (int64_t i = 0; i < a->size; i++) out->data[i] = 1.0f / (1.0f + expf(-a->data[i]));
-    return 0;
-}
-
-int ts_tanh_(const tensor *a, tensor *out) {
-    if (!a || !out || !ts_same_shape(a, out)) return -1;
-    for (int64_t i = 0; i < a->size; i++) out->data[i] = tanhf(a->data[i]);
-    return 0;
-}
-
-/* ---------------- linear algebra ---------------- */
-
-static int ts_mm_ref(const float *A, int64_t ar, int64_t ac, const float *B, int64_t br, int64_t bc, float *C) {
-    /* C[i,j] = sum_k A[i,k] * B[k,j] with A (ar x ac) and B (br x bc) */
-    if (ac != br) return -1;
-    for (int64_t i = 0; i < ar; i++) {
-        for (int64_t j = 0; j < bc; j++) {
-            float acc = 0.0f;
-            for (int64_t k = 0; k < ac; k++) acc += A[i * ac + k] * B[k * bc + j];
-            C[i * bc + j] = acc;
-        }
+Tensor subtract(const Tensor& a, const Tensor& b) {
+    require_same_shape(a, b);
+    Tensor output(a.shape());
+    for (std::size_t index = 0; index < a.size(); ++index) {
+        output[index] = a[index] - b[index];
     }
-    return 0;
+    return output;
 }
 
-int ts_mm(const tensor *a, const tensor *b, int ta, int tb, tensor *out) {
-    if (!a || !b || !out || a->ndim != 2 || b->ndim != 2 || out->ndim != 2) return -1;
-    int64_t ar = ta ? a->shape[1] : a->shape[0];
-    int64_t ac = ta ? a->shape[0] : a->shape[1];
-    int64_t br = tb ? b->shape[1] : b->shape[0];
-    int64_t bc = tb ? b->shape[0] : b->shape[1];
-    if (ac != br) return -1;
-    if (out->shape[0] != ar || out->shape[1] != bc) return -1;
-
-    /* element strides: row stride / column stride in the stored layout */
-    const int64_t a_ri = ta ? 1 : a->shape[1];      /* d(op(A))/di */
-    const int64_t a_rk = ta ? a->shape[1] : 1;      /* d(op(A))/dk */
-    const int64_t b_rk = tb ? 1 : b->shape[1];      /* d(op(B))/dk */
-    const int64_t b_cj = tb ? b->shape[1] : 1;      /* d(op(B))/dj */
-
-    for (int64_t i = 0; i < ar; i++) {
-        for (int64_t j = 0; j < bc; j++) {
-            float acc = 0.0f;
-            const float *ap = a->data + i * a_ri;
-            const float *bp = b->data + j * b_cj;
-            for (int64_t k = 0; k < ac; k++)
-                acc += ap[k * a_rk] * bp[k * b_rk];
-            out->data[i * bc + j] = acc;
-        }
+Tensor multiply(const Tensor& a, const Tensor& b) {
+    require_same_shape(a, b);
+    Tensor output(a.shape());
+    for (std::size_t index = 0; index < a.size(); ++index) {
+        output[index] = a[index] * b[index];
     }
-    (void)ts_mm_ref;
-    return 0;
+    return output;
 }
 
-/* ---------------- reductions ---------------- */
-
-float ts_sum(const tensor *t) {
-    if (!t) return 0.0f;
-    double s = 0.0;
-    for (int64_t i = 0; i < t->size; i++) s += (double)t->data[i];
-    return (float)s;
+Tensor operator+(const Tensor& a, const Tensor& b) {
+    return add(a, b);
 }
 
-float ts_mean(const tensor *t) {
-    if (!t || t->size == 0) return 0.0f;
-    return ts_sum(t) / (float)t->size;
+Tensor operator-(const Tensor& a, const Tensor& b) {
+    return subtract(a, b);
 }
 
-int ts_max(const tensor *t, float *out_val, int64_t *out_idx) {
-    if (!t || t->size == 0) return -1;
-    float m = t->data[0];
-    int64_t mi = 0;
-    for (int64_t i = 1; i < t->size; i++)
-        if (t->data[i] > m) { m = t->data[i]; mi = i; }
-    if (out_val) *out_val = m;
-    if (out_idx) *out_idx = mi;
-    return 0;
+Tensor operator*(const Tensor& a, const Tensor& b) {
+    return multiply(a, b);
 }
 
-int ts_softmax_rows(const tensor *x, tensor *out) {
-    if (!x || !out || x->ndim != 2 || !ts_same_shape(x, out)) return -1;
-    int64_t n = x->shape[0], c = x->shape[1];
-    for (int64_t r = 0; r < n; r++) {
-        const float *row = x->data + r * c;
-        float *orow = out->data + r * c;
-        float m = row[0];
-        for (int64_t j = 1; j < c; j++) if (row[j] > m) m = row[j];
-        double sum = 0.0;
-        for (int64_t j = 0; j < c; j++) { orow[j] = expf(row[j] - m); sum += (double)orow[j]; }
-        for (int64_t j = 0; j < c; j++) orow[j] = (float)((double)orow[j] / sum);
+Tensor operator*(const Tensor& input, float value) {
+    return scale(input, value);
+}
+
+Tensor operator*(float value, const Tensor& input) {
+    return input * value;
+}
+
+Tensor add_scalar(const Tensor& input, float value) {
+    return elementwise(input, [value](float item) { return item + value; });
+}
+
+Tensor scale(const Tensor& input, float value) {
+    return elementwise(input, [value](float item) { return item * value; });
+}
+
+Tensor add_bias(const Tensor& input, const Tensor& bias) {
+    const auto columns = static_cast<std::size_t>(input.shape().back());
+    if (bias.size() != columns) {
+        throw std::invalid_argument("bias must match the last tensor dimension");
     }
-    return 0;
-}
 
-static void ts_normalise(const float *x, int64_t n, int64_t d, float eps, float *out, int use_mean, int use_bias
-                        , const float *w, const float *b) {
-    for (int64_t r = 0; r < n; r++) {
-        const float *row = x + r * d;
-        double mean = 0.0, sq = 0.0;
-        if (use_mean) { for (int64_t j = 0; j < d; j++) mean += row[j]; mean /= (double)d; }
-        for (int64_t j = 0; j < d; j++) { double v = row[j] - mean; sq += v * v; }
-        double var = sq / (double)d;
-        float inv = (float)(1.0 / sqrt(var + (double)eps));
-        for (int64_t j = 0; j < d; j++) {
-            float v = (float)(((double)row[j] - mean) * inv);
-            if (w) v *= w[j];
-            if (use_bias && b) v += b[j];
-            out[r * d + j] = v;
-        }
+    Tensor output(input.shape());
+    const auto source = input.values();
+    auto destination = output.values();
+    const auto bias_values = bias.values();
+    for (std::size_t index = 0; index < input.size(); ++index) {
+        destination[index] = source[index] + bias_values[index % columns];
     }
+    return output;
 }
 
-int ts_rmsnorm(const tensor *x, const tensor *w, float eps, tensor *out) {
-    if (!x || !out || x->ndim != 2 || !ts_same_shape(x, out)) return -1;
-    int64_t d = x->shape[1];
-    if (w && w->size != d) return -1;
-    ts_normalise(x->data, x->shape[0], d, eps, out->data, 0, 0, w ? w->data : NULL, NULL);
-    return 0;
+Tensor relu(const Tensor& input) {
+    return elementwise(input, [](float value) { return std::max(value, 0.0f); });
 }
 
-int ts_layernorm(const tensor *x, const tensor *w, const tensor *b, float eps, tensor *out) {
-    if (!x || !out || x->ndim != 2 || !ts_same_shape(x, out)) return -1;
-    int64_t d = x->shape[1];
-    if (w && w->size != d) return -1;
-    if (b && b->size != d) return -1;
-    ts_normalise(x->data, x->shape[0], d, eps, out->data, 1, b ? 1 : 0,
-                 w ? w->data : NULL, b ? b->data : NULL);
-    return 0;
+Tensor gelu(const Tensor& input) {
+    constexpr float coefficient = 0.7978845608028654f;
+    return elementwise(input, [](float value) {
+        return 0.5f * value *
+               (1.0f + std::tanh(coefficient *
+                                 (value + 0.044715f * value * value * value)));
+    });
 }
 
-int ts_embedding(const tensor *table, const int32_t *ids, int64_t n_ids, tensor *out) {
-    if (!table || !ids || !out || table->ndim != 2) return -1;
-    int64_t rows = table->shape[0], d = table->shape[1];
-    if (out->ndim != 2 || out->shape[0] != n_ids || out->shape[1] != d) return -1;
-    for (int64_t i = 0; i < n_ids; i++) {
-        int32_t id = ids[i];
-        if (id < 0 || (int64_t)id >= rows) return -1;
-        memcpy(out->data + i * d, table->data + (int64_t)id * d, (size_t)d * sizeof(float));
+Tensor sigmoid(const Tensor& input) {
+    return elementwise(input, [](float value) {
+        return 1.0f / (1.0f + std::exp(-value));
+    });
+}
+
+Tensor tanh(const Tensor& input) {
+    return elementwise(input, [](float value) { return std::tanh(value); });
+}
+
+Tensor matmul(const Tensor& a, const Tensor& b, bool transpose_a, bool transpose_b) {
+    require_matrix(a);
+    require_matrix(b);
+    const auto a_rows = static_cast<std::size_t>(transpose_a ? a.shape()[1] : a.shape()[0]);
+    const auto a_columns = static_cast<std::size_t>(transpose_a ? a.shape()[0] : a.shape()[1]);
+    const auto b_rows = static_cast<std::size_t>(transpose_b ? b.shape()[1] : b.shape()[0]);
+    const auto b_columns = static_cast<std::size_t>(transpose_b ? b.shape()[0] : b.shape()[1]);
+    if (a_columns != b_rows) {
+        throw std::invalid_argument("matrix multiplication inner dimensions must match");
     }
-    return 0;
-}
 
-int ts_argmax_rows(const tensor *x, int64_t *out) {
-    if (!x || !out || x->ndim != 2) return -1;
-    int64_t n = x->shape[0], c = x->shape[1];
-    for (int64_t r = 0; r < n; r++) {
-        int64_t best = 0;
-        float bv = x->data[r * c];
-        for (int64_t j = 1; j < c; j++)
-            if (x->data[r * c + j] > bv) { bv = x->data[r * c + j]; best = j; }
-        out[r] = best;
-    }
-    return 0;
-}
-
-float ts_cross_entropy(const tensor *logits, const int32_t *labels, tensor *dlogits) {
-    if (!logits || !labels || logits->ndim != 2) return -1.0f;
-    int64_t n = logits->shape[0], c = logits->shape[1];
-    double total = 0.0;
-    tensor *probs = ts_new(2, logits->shape);
-    if (!probs) return -1.0f;
-    ts_softmax_rows(logits, probs);
-    for (int64_t r = 0; r < n; r++) {
-        int32_t y = labels[r];
-        if (y < 0 || (int64_t)y >= c) { ts_free(probs); return -1.0f; }
-        float p = probs->data[r * c + y];
-        if (p < 1e-12f) p = 1e-12f;
-        total += -log((double)p);
-    }
-    if (dlogits) {
-        for (int64_t r = 0; r < n; r++)
-            for (int64_t j = 0; j < c; j++) {
-                float p = probs->data[r * c + j];
-                float oh = (j == labels[r]) ? 1.0f : 0.0f;
-                dlogits->data[r * c + j] = (p - oh) / (float)n;
+    Tensor output({static_cast<std::int64_t>(a_rows), static_cast<std::int64_t>(b_columns)});
+    for (std::size_t row = 0; row < a_rows; ++row) {
+        for (std::size_t column = 0; column < b_columns; ++column) {
+            float accumulator = 0.0f;
+            for (std::size_t inner = 0; inner < a_columns; ++inner) {
+                const auto a_index = transpose_a
+                    ? inner * static_cast<std::size_t>(a.shape()[1]) + row
+                    : row * static_cast<std::size_t>(a.shape()[1]) + inner;
+                const auto b_index = transpose_b
+                    ? column * static_cast<std::size_t>(b.shape()[1]) + inner
+                    : inner * static_cast<std::size_t>(b.shape()[1]) + column;
+                accumulator += a[a_index] * b[b_index];
             }
+            output[row * b_columns + column] = accumulator;
+        }
     }
-    ts_free(probs);
-    return (float)(total / (double)n);
+    return output;
 }
 
-int ts_sgd_step(tensor *p, const tensor *g, float lr) {
-    if (!p || !g || !ts_same_shape(p, g)) return -1;
-    for (int64_t i = 0; i < p->size; i++) p->data[i] -= lr * g->data[i];
-    return 0;
+float sum(const Tensor& tensor) {
+    return std::accumulate(tensor.values().begin(), tensor.values().end(), 0.0);
 }
 
-/* ---------------- persistence ---------------- */
-
-static const char TS_MAGIC[4] = { 'T', 'S', '0', '1' };
-
-int ts_save(const char *path, const tensor *t) {
-    if (!path || !t) return -1;
-    FILE *f = fopen(path, "wb");
-    if (!f) return -1;
-    int32_t ndim = t->ndim;
-    int64_t size = t->size;
-    int64_t shape[TS_MAX_DIMS] = { 0, 0, 0, 0 };
-    for (int i = 0; i < t->ndim; i++) shape[i] = t->shape[i];
-    int ok = fwrite(TS_MAGIC, 1, 4, f) == 4
-          && fwrite(&ndim, sizeof(ndim), 1, f) == 1
-          && fwrite(&size, sizeof(size), 1, f) == 1
-          && fwrite(shape, sizeof(int64_t), TS_MAX_DIMS, f) == TS_MAX_DIMS
-          && fwrite(t->data, sizeof(float), (size_t)t->size, f) == (size_t)t->size;
-    fclose(f);
-    return ok ? 0 : -1;
+float mean(const Tensor& tensor) {
+    return sum(tensor) / static_cast<float>(tensor.size());
 }
 
-tensor *ts_load(const char *path) {
-    if (!path) return NULL;
-    FILE *f = fopen(path, "rb");
-    if (!f) return NULL;
-    char magic[4];
-    int32_t ndim = 0;
-    int64_t size = 0;
-    int64_t shape[TS_MAX_DIMS] = { 0, 0, 0, 0 };
-    if (fread(magic, 1, 4, f) != 4 || memcmp(magic, TS_MAGIC, 4) != 0
-        || fread(&ndim, sizeof(ndim), 1, f) != 1
-        || fread(&size, sizeof(size), 1, f) != 1
-        || fread(shape, sizeof(int64_t), TS_MAX_DIMS, f) != TS_MAX_DIMS) {
-        fclose(f);
-        return NULL;
+std::pair<float, std::size_t> max(const Tensor& tensor) {
+    const auto values = tensor.values();
+    const auto maximum = std::max_element(values.begin(), values.end());
+    return {*maximum, static_cast<std::size_t>(maximum - values.begin())};
+}
+
+Tensor softmax_rows(const Tensor& input) {
+    require_matrix(input);
+    const auto columns = static_cast<std::size_t>(input.shape()[1]);
+    const auto rows = static_cast<std::size_t>(input.shape()[0]);
+    Tensor output(input.shape());
+    for (std::size_t row = 0; row < rows; ++row) {
+        const auto offset = row * columns;
+        const auto max_value = *std::max_element(
+            input.values().begin() + static_cast<std::ptrdiff_t>(offset),
+            input.values().begin() + static_cast<std::ptrdiff_t>(offset + columns));
+        double denominator = 0.0;
+        for (std::size_t column = 0; column < columns; ++column) {
+            output[offset + column] = std::exp(input[offset + column] - max_value);
+            denominator += output[offset + column];
+        }
+        for (std::size_t column = 0; column < columns; ++column) {
+            output[offset + column] =
+                static_cast<float>(output[offset + column] / denominator);
+        }
     }
-    tensor *t = ts_new(ndim, shape);
-    if (!t || t->size != size) { ts_free(t); fclose(f); return NULL; }
-    size_t got = fread(t->data, sizeof(float), (size_t)t->size, f);
-    fclose(f);
-    if (got != (size_t)t->size) { ts_free(t); return NULL; }
-    return t;
+    return output;
+}
+
+Tensor rmsnorm(const Tensor& input, float epsilon, const Tensor* weight) {
+    return normalize(input, false, epsilon, weight, nullptr);
+}
+
+Tensor layernorm(const Tensor& input, float epsilon, const Tensor* weight, const Tensor* bias) {
+    return normalize(input, true, epsilon, weight, bias);
+}
+
+Tensor embedding(const Tensor& table, std::span<const std::int32_t> ids) {
+    require_matrix(table);
+    const auto columns = table.shape()[1];
+    Tensor output({static_cast<std::int64_t>(ids.size()), columns});
+    for (std::size_t row = 0; row < ids.size(); ++row) {
+        const auto id = ids[row];
+        if (id < 0 || id >= table.shape()[0]) {
+            throw std::out_of_range("embedding index is outside the table");
+        }
+        const auto source = static_cast<std::size_t>(id * columns);
+        const auto destination = row * static_cast<std::size_t>(columns);
+        std::ranges::copy(table.values().subspan(source, static_cast<std::size_t>(columns)),
+                          output.values().begin() + static_cast<std::ptrdiff_t>(destination));
+    }
+    return output;
+}
+
+std::vector<std::size_t> argmax_rows(const Tensor& input) {
+    require_matrix(input);
+    const auto rows = static_cast<std::size_t>(input.shape()[0]);
+    const auto columns = static_cast<std::size_t>(input.shape()[1]);
+    std::vector<std::size_t> indices(rows);
+    for (std::size_t row = 0; row < rows; ++row) {
+        const auto offset = row * columns;
+        const auto begin = input.values().begin() + static_cast<std::ptrdiff_t>(offset);
+        indices[row] = static_cast<std::size_t>(
+            std::max_element(begin, begin + static_cast<std::ptrdiff_t>(columns)) - begin);
+    }
+    return indices;
+}
+
+CrossEntropyResult cross_entropy(const Tensor& logits, std::span<const std::int32_t> labels) {
+    require_matrix(logits);
+    const auto rows = static_cast<std::size_t>(logits.shape()[0]);
+    const auto columns = static_cast<std::size_t>(logits.shape()[1]);
+    if (labels.size() != rows) {
+        throw std::invalid_argument("label count must match the number of logits rows");
+    }
+
+    Tensor probabilities = softmax_rows(logits);
+    Tensor gradient(logits.shape());
+    double total_loss = 0.0;
+    for (std::size_t row = 0; row < rows; ++row) {
+        const auto label = labels[row];
+        if (label < 0 || static_cast<std::size_t>(label) >= columns) {
+            throw std::out_of_range("class label is outside the logits dimension");
+        }
+        const auto offset = row * columns;
+        const auto target = static_cast<std::size_t>(label);
+        total_loss -= std::log(std::max(
+            static_cast<double>(probabilities[offset + target]), 1e-12));
+        for (std::size_t column = 0; column < columns; ++column) {
+            gradient[offset + column] =
+                (probabilities[offset + column] - (column == target ? 1.0f : 0.0f)) /
+                static_cast<float>(rows);
+        }
+    }
+    return {static_cast<float>(total_loss / static_cast<double>(rows)), std::move(gradient)};
+}
+
+void sgd_step(Tensor& parameter, const Tensor& gradient, float learning_rate) {
+    require_same_shape(parameter, gradient);
+    for (std::size_t index = 0; index < parameter.size(); ++index) {
+        parameter[index] -= learning_rate * gradient[index];
+    }
+}
+
+void save(const std::filesystem::path& path, const Tensor& tensor) {
+    std::ofstream file(path, std::ios::binary);
+    if (!file) {
+        throw std::runtime_error("could not open tensor file for writing: " + path.string());
+    }
+
+    const auto rank = static_cast<std::int32_t>(tensor.rank());
+    const auto count = static_cast<std::int64_t>(tensor.size());
+    std::array<std::int64_t, maximum_rank> dimensions{};
+    std::ranges::copy(tensor.shape(), dimensions.begin());
+    file.write(file_magic.data(), static_cast<std::streamsize>(file_magic.size()));
+    file.write(reinterpret_cast<const char*>(&rank), sizeof(rank));
+    file.write(reinterpret_cast<const char*>(&count), sizeof(count));
+    file.write(reinterpret_cast<const char*>(dimensions.data()), sizeof(dimensions));
+    file.write(reinterpret_cast<const char*>(tensor.values().data()),
+               static_cast<std::streamsize>(tensor.values().size_bytes()));
+    if (!file) {
+        throw std::runtime_error("failed while writing tensor file: " + path.string());
+    }
+}
+
+Tensor load(const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) {
+        throw std::runtime_error("could not open tensor file for reading: " + path.string());
+    }
+
+    std::array<char, file_magic.size()> magic{};
+    std::int32_t rank = 0;
+    std::int64_t count = 0;
+    std::array<std::int64_t, maximum_rank> dimensions{};
+    file.read(magic.data(), static_cast<std::streamsize>(magic.size()));
+    file.read(reinterpret_cast<char*>(&rank), sizeof(rank));
+    file.read(reinterpret_cast<char*>(&count), sizeof(count));
+    file.read(reinterpret_cast<char*>(dimensions.data()), sizeof(dimensions));
+    if (!file || magic != file_magic || rank < 1 ||
+        rank > static_cast<std::int32_t>(maximum_rank)) {
+        throw std::runtime_error("invalid tensor file header: " + path.string());
+    }
+
+    Shape shape(dimensions.begin(), dimensions.begin() + rank);
+    Tensor tensor(std::move(shape));
+    if (tensor.size() != static_cast<std::size_t>(count)) {
+        throw std::runtime_error("tensor file size does not match its shape: " + path.string());
+    }
+    file.read(reinterpret_cast<char*>(tensor.values().data()),
+              static_cast<std::streamsize>(tensor.values().size_bytes()));
+    if (!file) {
+        throw std::runtime_error("truncated tensor file: " + path.string());
+    }
+    return tensor;
+}
+
+std::string_view version() noexcept {
+    return version_string;
 }
 
 } // namespace ts

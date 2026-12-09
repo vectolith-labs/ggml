@@ -2,78 +2,106 @@
  *
  * Copyright (c) 2026 Ganiyu (vectolith-labs). MIT licensed.
  *
- * C++20, row-major, float32 only. No dependencies beyond the standard library.
- * Everything here is written from scratch for this repo.
+ * C++20, row-major, float32 only. No third-party dependencies.
  */
 #ifndef TS_TENSOR_HPP
 #define TS_TENSOR_HPP
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <iosfwd>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace ts {
 
-#define TS_MAX_DIMS 4
+using Shape = std::vector<std::int64_t>;
 
-struct tensor {
-    int ndim;
-    int64_t shape[TS_MAX_DIMS];
-    int64_t size;
-    float *data;
-    int owns;
+class Tensor {
+public:
+    explicit Tensor(Shape shape, float value = 0.0f);
+    Tensor(const Tensor& other);
+    Tensor& operator=(const Tensor& other);
+    Tensor(Tensor&&) noexcept = default;
+    Tensor& operator=(Tensor&&) noexcept = default;
+
+    [[nodiscard]] const Shape& shape() const noexcept { return shape_; }
+    [[nodiscard]] std::size_t rank() const noexcept { return shape_.size(); }
+    [[nodiscard]] std::size_t size() const noexcept { return storage_->size(); }
+    [[nodiscard]] bool same_shape(const Tensor& other) const noexcept;
+
+    [[nodiscard]] std::span<float> values() noexcept { return *storage_; }
+    [[nodiscard]] std::span<const float> values() const noexcept { return *storage_; }
+    [[nodiscard]] float& operator[](std::size_t index) { return storage_->at(index); }
+    [[nodiscard]] const float& operator[](std::size_t index) const { return storage_->at(index); }
+
+    void fill(float value) noexcept;
+    [[nodiscard]] Tensor reshape(Shape shape) const;
+    [[nodiscard]] Tensor transpose2d() const;
+
+private:
+    Tensor(Shape shape, std::shared_ptr<std::vector<float>> storage);
+
+    Shape shape_;
+    std::shared_ptr<std::vector<float>> storage_;
 };
 
-/* creation */
-tensor *ts_new(int ndim, const int64_t *shape);
-tensor *ts_zeros(int ndim, const int64_t *shape);
-tensor *ts_filled(int ndim, const int64_t *shape, float v);
-tensor *ts_rand_normal(int ndim, const int64_t *shape, float std, uint64_t *state);
-tensor *ts_arange(int64_t n);
-tensor *ts_copy(const tensor *t);
-void ts_free(tensor *t);
+[[nodiscard]] Tensor zeros(Shape shape);
+[[nodiscard]] Tensor filled(Shape shape, float value);
+[[nodiscard]] Tensor randn(Shape shape, float standard_deviation, std::uint64_t& seed);
+[[nodiscard]] Tensor arange(std::int64_t count);
+[[nodiscard]] Tensor copy(const Tensor& tensor);
+std::ostream& operator<<(std::ostream& stream, const Tensor& tensor);
 
-/* shape helpers */
-int64_t ts_numel(const tensor *t);
-int ts_same_shape(const tensor *a, const tensor *b);
-tensor *ts_reshape(const tensor *t, int ndim, const int64_t *shape);
-tensor *ts_transpose2d(const tensor *t);
-void ts_print(const tensor *t, const char *label);
+[[nodiscard]] Tensor add(const Tensor& a, const Tensor& b);
+[[nodiscard]] Tensor subtract(const Tensor& a, const Tensor& b);
+[[nodiscard]] Tensor multiply(const Tensor& a, const Tensor& b);
+[[nodiscard]] Tensor operator+(const Tensor& a, const Tensor& b);
+[[nodiscard]] Tensor operator-(const Tensor& a, const Tensor& b);
+[[nodiscard]] Tensor operator*(const Tensor& a, const Tensor& b);
+[[nodiscard]] Tensor operator*(const Tensor& input, float value);
+[[nodiscard]] Tensor operator*(float value, const Tensor& input);
+[[nodiscard]] Tensor add_scalar(const Tensor& input, float value);
+[[nodiscard]] Tensor scale(const Tensor& input, float value);
+[[nodiscard]] Tensor add_bias(const Tensor& input, const Tensor& bias);
 
-/* elementwise */
-int ts_fill(tensor *t, float v);
-int ts_add(const tensor *a, const tensor *b, tensor *out);
-int ts_sub(const tensor *a, const tensor *b, tensor *out);
-int ts_mul(const tensor *a, const tensor *b, tensor *out);
-int ts_add_scalar(const tensor *a, float s, tensor *out);
-int ts_scale(const tensor *a, float s, tensor *out);
-int ts_add_bias(const tensor *a, const tensor *bias, tensor *out);
+[[nodiscard]] Tensor relu(const Tensor& input);
+[[nodiscard]] Tensor gelu(const Tensor& input);
+[[nodiscard]] Tensor sigmoid(const Tensor& input);
+[[nodiscard]] Tensor tanh(const Tensor& input);
 
-int ts_relu(const tensor *a, tensor *out);
-int ts_gelu(const tensor *a, tensor *out);
-int ts_sigmoid(const tensor *a, tensor *out);
-int ts_tanh_(const tensor *a, tensor *out);
+[[nodiscard]] Tensor matmul(const Tensor& a, const Tensor& b,
+                            bool transpose_a = false, bool transpose_b = false);
 
-/* linear algebra */
-int ts_mm(const tensor *a, const tensor *b, int ta, int tb, tensor *out);
+[[nodiscard]] float sum(const Tensor& tensor);
+[[nodiscard]] float mean(const Tensor& tensor);
+[[nodiscard]] std::pair<float, std::size_t> max(const Tensor& tensor);
+[[nodiscard]] Tensor softmax_rows(const Tensor& input);
+[[nodiscard]] Tensor rmsnorm(const Tensor& input, float epsilon,
+                             const Tensor* weight = nullptr);
+[[nodiscard]] Tensor layernorm(const Tensor& input, float epsilon,
+                               const Tensor* weight = nullptr, const Tensor* bias = nullptr);
+[[nodiscard]] Tensor embedding(const Tensor& table, std::span<const std::int32_t> ids);
+[[nodiscard]] std::vector<std::size_t> argmax_rows(const Tensor& input);
 
-/* reductions and normalisation */
-float ts_sum(const tensor *t);
-float ts_mean(const tensor *t);
-int ts_max(const tensor *t, float *out_val, int64_t *out_idx);
-int ts_softmax_rows(const tensor *x, tensor *out);
-int ts_rmsnorm(const tensor *x, const tensor *w, float eps, tensor *out);
-int ts_layernorm(const tensor *x, const tensor *w, const tensor *b, float eps, tensor *out);
-int ts_embedding(const tensor *table, const int32_t *ids, int64_t n_ids, tensor *out);
-int ts_argmax_rows(const tensor *x, int64_t *out);
-float ts_cross_entropy(const tensor *logits, const int32_t *labels, tensor *dlogits);
-int ts_sgd_step(tensor *p, const tensor *g, float lr);
+struct CrossEntropyResult {
+    float loss;
+    Tensor gradient;
+};
 
-/* persistence */
-int ts_save(const char *path, const tensor *t);
-tensor *ts_load(const char *path);
+[[nodiscard]] CrossEntropyResult cross_entropy(
+    const Tensor& logits, std::span<const std::int32_t> labels);
+void sgd_step(Tensor& parameter, const Tensor& gradient, float learning_rate);
 
-const char *ts_version();
+void save(const std::filesystem::path& path, const Tensor& tensor);
+[[nodiscard]] Tensor load(const std::filesystem::path& path);
+[[nodiscard]] std::string_view version() noexcept;
 
 } // namespace ts
 
-#endif /* TS_TENSOR_HPP */
+#endif
