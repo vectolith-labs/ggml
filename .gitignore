@@ -1,0 +1,10 @@
+*.o
+*.a
+/build/
+test_tensor
+train_mlp
+test_asan
+train_asan
+dbg
+dbg2
+*.bin

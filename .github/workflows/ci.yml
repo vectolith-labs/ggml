@@ -1,0 +1,20 @@
+name: ci
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run unit tests
+        run: make test
+      - name: Sanitizer build
+        run: |
+          cc -g -O1 -fsanitize=address,undefined -Iinclude tests/test_tensor.c src/tensor.c -lm -o test_asan
+          ./test_asan
+      - name: Train the example model
+        run: make train && ./train_mlp
