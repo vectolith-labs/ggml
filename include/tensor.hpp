@@ -1,6 +1,6 @@
 /* tensor.hpp - a small, self-contained tensor library for machine learning.
  *
- * Copyright (c) 2026 Ganiyu (vectolith-labs). MIT licensed.
+ * Copyright (c) 2026 vectolith. MIT licensed.
  *
  * C++20, row-major, float32 only. No third-party dependencies.
  */

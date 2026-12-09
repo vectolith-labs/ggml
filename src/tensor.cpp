@@ -1,5 +1,5 @@
 /* tensor.cpp - implementation of the ts tensor library.
- * Copyright (c) 2026 Ganiyu (vectolith-labs). MIT licensed. */
+ * Copyright (c) 2026 vectolith. MIT licensed. */
 #include "tensor.hpp"
 
 #include <algorithm>
