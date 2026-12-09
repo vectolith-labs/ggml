@@ -2,8 +2,8 @@
 
 A small, self-contained C++20 tensor library for machine learning. Tensors own
 their storage with RAII, expose typed spans for contiguous data, and throw
-standard exceptions when shapes or arguments are invalid. Reshapes share
-storage safely through shared ownership.
+standard exceptions when shapes or arguments are invalid. Copying a `Tensor`
+copies its values; `reshape` explicitly creates a shared-storage view.
 
 The project has no third-party dependencies. Data is row-major and float32.
 
@@ -19,9 +19,11 @@ The project has no third-party dependencies. Data is row-major and float32.
 - In-place SGD updates and binary save/load
 
 The public API is in namespace `ts`. `Tensor` manages its data automatically;
-invalid shapes, mismatched operands, and invalid indices report standard C++
-exceptions. Contiguous data is accessible as `std::span`, and tensors can be
-written to standard output with `operator<<`.
+shapes have one to four positive dimensions. Invalid shapes or mismatched
+operands throw `std::invalid_argument`; invalid labels and embedding indices
+throw `std::out_of_range`; file errors throw `std::runtime_error`. Contiguous
+data is accessible as `std::span`, and tensors can be written to standard
+output with `operator<<`.
 
 ## Build
 
@@ -44,6 +46,37 @@ ctest --test-dir build --output-on-failure
 `examples/train_mlp.cpp` trains a 2-layer MLP (2 → 32 → 4) on four Gaussian
 blobs. It uses value-returning tensor operations, RAII-managed storage, standard
 containers for labels, and exception-based error reporting.
+
+Basic use:
+
+```cpp
+#include "tensor.hpp"
+
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <iostream>
+
+int main() {
+    std::uint64_t seed = 42;
+    auto input = ts::randn({2, 3}, 0.1f, seed);
+    auto weights = ts::randn({3, 2}, 0.1f, seed);
+    auto logits = ts::matmul(input, weights);
+    auto probabilities = ts::softmax_rows(logits);
+
+    const std::array<std::int32_t, 2> labels{0, 1};
+    auto [loss, gradient] = ts::cross_entropy(logits, labels);
+    ts::sgd_step(weights, ts::matmul(input, gradient, true), 0.1f);
+
+    ts::save(std::filesystem::path{"weights.bin"}, weights);
+    auto restored_weights = ts::load(std::filesystem::path{"weights.bin"});
+    std::cout << "loss: " << loss << '\n' << probabilities << restored_weights;
+}
+```
+
+Arithmetic is available through named functions (`ts::add`, `ts::scale`) or
+operators (`a + b`, `a * b`, `a * scalar`). Mutable contiguous elements are
+available through `tensor.values()` or checked indexing with `tensor[index]`.
 
 ## Testing
 
