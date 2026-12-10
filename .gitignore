@@ -8,3 +8,9 @@ train_asan
 dbg
 dbg2
 *.bin
+test_blud
+test_asan
+blud.o
+libblud.a
+train_mlp
+build/
