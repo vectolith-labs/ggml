@@ -1,6 +1,6 @@
-/* blud.cpp - implementation of the blud.cpp tensor library.
+/* tensor.cpp - implementation of the ts tensor library.
  * Copyright (c) 2026 vectolith. MIT licensed. */
-#include "blud.hpp"
+#include "tensor.hpp"
 
 #include <algorithm>
 #include <array>
@@ -14,7 +14,7 @@
 #include <stdexcept>
 #include <string>
 
-namespace blud {
+namespace ts {
 namespace {
 
 constexpr std::string_view version_string = "0.2.0";
@@ -535,4 +535,4 @@ std::string_view version() noexcept {
     return version_string;
 }
 
-} // namespace blud
+} // namespace ts

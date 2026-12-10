@@ -2,24 +2,24 @@ CXX     ?= c++
 CXXFLAGS ?= -O2 -std=c++20 -Wall -Wextra -Wpedantic
 INCLUDES = -Iinclude
 
-SRC   = src/blud.cpp
-TESTS = tests/test_blud.cpp
+SRC   = src/tensor.cpp
+TESTS = tests/test_tensor.cpp
 EXAMPLES = examples/train_mlp.cpp
 
-all: libblud.a test train
+all: libtensor.a test train
 
-libblud.a: $(SRC) include/blud.hpp
-	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(SRC) -o blud.o
-	ar rcs $@ blud.o
+libtensor.a: $(SRC) include/tensor.hpp
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -c $(SRC) -o tensor.o
+	ar rcs $@ tensor.o
 
-test: libblud.a $(TESTS)
-	$(CXX) $(CXXFLAGS) $(INCLUDES) $(TESTS) libblud.a -o test_blud
-	./test_blud
+test: libtensor.a $(TESTS)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $(TESTS) libtensor.a -o test_tensor
+	./test_tensor
 
-train: libblud.a $(EXAMPLES)
-	$(CXX) $(CXXFLAGS) $(INCLUDES) $(EXAMPLES) libblud.a -o train_mlp
+train: libtensor.a $(EXAMPLES)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $(EXAMPLES) libtensor.a -o train_mlp
 
 clean:
-	rm -f libblud.a blud.o test_blud train_mlp
+	rm -f libtensor.a tensor.o test_tensor train_mlp
 
 .PHONY: all test train clean

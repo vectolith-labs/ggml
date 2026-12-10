@@ -14,7 +14,7 @@ jobs:
         run: make test
       - name: Sanitizer build
         run: |
-          c++ -std=c++20 -g -O1 -fsanitize=address,undefined -Iinclude tests/test_blud.cpp src/blud.cpp -o test_asan
+          c++ -std=c++20 -g -O1 -fsanitize=address,undefined -Iinclude tests/test_tensor.cpp src/tensor.cpp -o test_asan
           ./test_asan
       - name: Train the example model
         run: make train && ./train_mlp
