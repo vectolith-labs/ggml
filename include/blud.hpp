@@ -1,4 +1,4 @@
-/* tensor.hpp - a small, self-contained tensor library for machine learning.
+/* blud.hpp - a small, self-contained tensor library for machine learning.
  *
  * Copyright (c) 2026 vectolith. MIT licensed.
  *
@@ -18,7 +18,7 @@
 #include <utility>
 #include <vector>
 
-namespace ts {
+namespace blud {
 
 using Shape = std::vector<std::int64_t>;
 
@@ -102,6 +102,6 @@ void save(const std::filesystem::path& path, const Tensor& tensor);
 [[nodiscard]] Tensor load(const std::filesystem::path& path);
 [[nodiscard]] std::string_view version() noexcept;
 
-} // namespace ts
+} // namespace blud
 
 #endif
